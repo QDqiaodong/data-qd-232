@@ -48,8 +48,14 @@ class BlockFile:
     def sync(self):
         os.fsync(self._fd)
 
+    def close(self):
+        if self._fd >= 0:
+            fd = self._fd
+            self._fd = -1
+            os.close(fd)
+
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        os.close(self._fd)
+        self.close()
