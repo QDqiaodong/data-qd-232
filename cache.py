@@ -1,6 +1,7 @@
 """Bounded LRU write-back buffer for a fixed-size block file."""
 
 from collections import OrderedDict
+from collections.abc import Mapping
 import os
 import struct
 import weakref
@@ -29,6 +30,35 @@ class _Page:
     def __init__(self, data, dirty=False):
         self.data = data
         self.dirty = dirty
+
+
+class PoolPressureError(RuntimeError):
+    """Raised when no page may be evicted to admit a miss.
+
+    This is a pure admission decision: the pool has not touched any backing
+    file, installed the requested page, or changed cache membership or use
+    order.  It is distinct from :class:`PoolWritebackError`, which means a
+    victim existed but its dirty write-back failed.
+    """
+
+
+class PoolWritebackError(OSError):
+    """A dirty victim could not be written back during admission.
+
+    ``volume`` and ``page`` identify the victim.  ``oserror`` is the original
+    :class:`OSError` (also available as ``__cause__``).  The victim keeps its
+    complete latest cached value and stays dirty for a later retry.
+    """
+
+    def __init__(self, volume, page, oserror):
+        self.volume = volume
+        self.page = page
+        self.oserror = oserror
+        super().__init__(
+            "write-back failed for volume {!r} page {}: {}".format(
+                volume, page, oserror
+            )
+        )
 
 
 class ExportHandle:
@@ -734,3 +764,339 @@ class _RecoveryJournal:
         offset = self.SLOT_BASE + slot * self._slot_stride()
         self._write_all(header, offset)
         self._write_all(data, offset + self.SLOT_HEADER_SIZE)
+
+
+class _PoolPage:
+    """One resident page shared by every access object of a volume."""
+
+    __slots__ = ("volume", "page", "data", "dirty")
+
+    def __init__(self, volume, page, data, dirty=False):
+        self.volume = volume
+        self.page = page
+        self.data = data
+        self.dirty = dirty
+
+
+class _PoolVolume:
+    """Internal bookkeeping for one volume; holds the borrowed backing."""
+
+    __slots__ = ("name", "backing", "floor", "pages")
+
+    def __init__(self, name, backing, floor):
+        self.name = name
+        self.backing = backing
+        self.floor = floor
+        # page number -> _PoolPage, for resident pages of this volume only.
+        self.pages = {}
+
+
+class PoolVolume:
+    """Read/write/durability handle for one volume of a :class:`BufferPool`.
+
+    Multiple handles for the same volume share content and access order.
+    Handles do not own the backing file and never close it.
+    """
+
+    __slots__ = ("_pool", "_name")
+
+    def __init__(self, pool, name):
+        self._pool = pool
+        self._name = name
+
+    @property
+    def name(self):
+        return self._name
+
+    def read(self, page):
+        return self._pool._read(self._name, page)
+
+    def write(self, page, data):
+        return self._pool._write(self._name, page, data)
+
+    def flush(self):
+        return self._pool._flush_volume(self._name)
+
+
+class BufferPool:
+    """Capacity shared by several volumes, with per-volume reserved floors.
+
+    ``backings`` maps fixed, non-empty volume names to already-open
+    :class:`blocks.BlockFile` objects.  The pool borrows but never closes
+    them, and all calls are expected to be serialized by the caller.
+
+    ``capacity`` bounds the total number of resident pages across all
+    volumes.  ``floors`` reserves, for each volume, how many already-resident
+    pages may not be chosen as another volume's eviction victim.  Floors are
+    not pre-filled with cache: an unused reservation keeps nothing resident.
+    """
+
+    def __init__(self, backings, *, capacity, floors):
+        if not isinstance(backings, Mapping) or not backings:
+            raise ValueError("backings must be a non-empty mapping")
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("capacity must be a positive integer")
+        if not isinstance(floors, Mapping):
+            raise ValueError("floors must be a mapping of every volume")
+
+        volumes = {}
+        for name, backing in backings.items():
+            if type(name) is not str or not name:
+                raise ValueError("volume names must be non-empty strings")
+            page_size = getattr(backing, "page_size", None)
+            page_count = getattr(backing, "pages", None)
+            if (
+                type(page_size) is not int
+                or page_size < 1
+                or type(page_count) is not int
+                or page_count < 0
+                or not callable(getattr(backing, "read", None))
+                or not callable(getattr(backing, "write", None))
+                or not callable(getattr(backing, "sync", None))
+                or not callable(getattr(backing, "check", None))
+            ):
+                raise ValueError(
+                    "backings must be opened BlockFile-like objects"
+                )
+            volumes[name] = _PoolVolume(name, backing, 0)
+
+        self._capacity = capacity
+        self._volumes = volumes
+        self._order = OrderedDict()  # (name, page) -> _PoolPage, LRU first
+        self._floors = self._validated_floors(floors)
+        for name, floor in self._floors.items():
+            volumes[name].floor = floor
+
+    @property
+    def capacity(self):
+        return self._capacity
+
+    @property
+    def resident(self):
+        """Number of pages currently held across all volumes."""
+        return len(self._order)
+
+    def volume(self, name):
+        """Return an access handle for ``name``; a new handle each call."""
+        if type(name) is not str or name not in self._volumes:
+            raise KeyError(name)
+        return PoolVolume(self, name)
+
+    def set_floors(self, floors):
+        """Replace every floor as a whole, without I/O or cache changes."""
+        new_floors = self._validated_floors(floors)
+        for name, floor in new_floors.items():
+            self._volumes[name].floor = floor
+        self._floors = new_floors
+
+    def _validated_floors(self, floors):
+        if not isinstance(floors, Mapping):
+            raise ValueError("floors must be a mapping of every volume")
+        unknown = set(floors) - set(self._volumes)
+        if unknown:
+            raise ValueError(
+                "floors names unknown volumes: {!r}".format(sorted(unknown))
+            )
+        result = {}
+        total = 0
+        for name in self._volumes:
+            if name not in floors:
+                raise ValueError(
+                    "floors must give a value for volume {!r}".format(name)
+                )
+            value = floors[name]
+            if type(value) is not int or value < 0:
+                raise ValueError(
+                    "floor for volume {!r} must be a non-negative integer".format(
+                        name
+                    )
+                )
+            total += value
+            result[name] = value
+        if total > self._capacity:
+            raise ValueError(
+                "reserved floors ({}) exceed pool capacity ({})".format(
+                    total, self._capacity
+                )
+            )
+        return result
+
+    # -- internal helpers -------------------------------------------------
+
+    def _check_page(self, name, page):
+        self._volumes[name].backing.check(page)
+
+    def _check_write(self, name, data):
+        page_size = self._volumes[name].backing.page_size
+        if not isinstance(data, bytes) or len(data) != page_size:
+            raise ValueError("write requires exactly one page of bytes")
+
+    def _protected(self, name):
+        """Whether a volume is at or below its reserved floor.
+
+        Such a volume's pages are not offered to other volumes as victims.
+        """
+        volume = self._volumes[name]
+        return len(volume.pages) <= volume.floor
+
+    def _candidates(self, requester):
+        """Yield evictable pages in LRU order.
+
+        Another volume contributes pages only while it is strictly above its
+        floor.  The requesting volume may replace its own page in place when
+        it already holds at least its floor, so the replacement keeps its
+        count unchanged instead of dropping a protected page.
+        """
+        me = self._volumes[requester]
+        own_allowed = bool(me.pages) and len(me.pages) >= me.floor
+        for entry in self._order.values():
+            if entry.volume == requester:
+                if own_allowed:
+                    yield entry
+            elif not self._protected(entry.volume):
+                yield entry
+
+    def _pick_clean(self, requester):
+        for entry in self._candidates(requester):
+            if not entry.dirty:
+                return entry
+        return None
+
+    def _has_candidate(self, requester):
+        for _ in self._candidates(requester):
+            return True
+        return False
+
+    def _pick_dirty(self, requester):
+        for entry in self._candidates(requester):
+            if entry.dirty:
+                return entry
+        return None
+
+    def _pressure_error(self, name):
+        return PoolPressureError(
+            "no evictable page: volume {!r} is at its reserved floor and "
+            "every other volume's resident pages are reserved".format(name)
+        )
+
+    def _writeback(self, entry):
+        """Write a dirty victim; on success it is no longer dirty.
+
+        A partial write failure leaves the complete latest value and dirty
+        bit in the cache and does not change its use order.  The backing may
+        remain partially written; that is not rolled back.
+        """
+        backing = self._volumes[entry.volume].backing
+        try:
+            backing.write(entry.page, entry.data)
+        except OSError as exc:
+            raise PoolWritebackError(entry.volume, entry.page, exc) from exc
+        entry.dirty = False
+
+    def _evict_one(self, entry):
+        volume = self._volumes[entry.volume]
+        del self._order[(entry.volume, entry.page)]
+        del volume.pages[entry.page]
+
+    def _load(self, name, page):
+        """Read one complete page, sized to the volume's page length."""
+        volume = self._volumes[name]
+        data = volume.backing.read(page)
+        if len(data) != volume.backing.page_size:
+            raise OSError("short backing page read")
+        return bytes(data)
+
+    # -- public operations through PoolVolume ----------------------------
+
+    def _read(self, name, page):
+        self._check_page(name, page)
+        key = (name, page)
+        entry = self._order.get(key)
+        if entry is not None:
+            self._order.move_to_end(key)
+            return entry.data
+
+        # A full pool with no eligible victim rejects before any device
+        # access.  Eligibility is pure metadata, so a pressure rejection
+        # leaves the cache, dirty bits and LRU order untouched.
+        if len(self._order) >= self._capacity and not self._has_candidate(name):
+            raise self._pressure_error(name)
+
+        # Complete the miss read before any eviction side effect: a read
+        # error must leave membership, dirty bits and order untouched.
+        data = self._load(name, page)
+        if len(self._order) >= self._capacity:
+            entry = self._admit_miss(name, page, data)
+            return entry.data
+        entry = _PoolPage(name, page, data)
+        self._install(entry)
+        return entry.data
+
+    def _write(self, name, page, data):
+        self._check_page(name, page)
+        self._check_write(name, data)
+        key = (name, page)
+        entry = self._order.get(key)
+        if entry is not None:
+            entry.data = bytes(data)
+            entry.dirty = True
+            self._order.move_to_end(key)
+            return None
+        if len(self._order) >= self._capacity:
+            self._admit_miss(name, page, bytes(data), dirty=True)
+            return None
+        self._install(_PoolPage(name, page, bytes(data), dirty=True))
+        return None
+
+    def _admit_miss(self, name, page, data, dirty=False):
+        """Evict one page to make room for ``data``.
+
+        With any eligible page at all, an eligible clean page is preferred
+        because it needs no I/O.  Only when every candidate is dirty is a
+        single write-back attempted; if it fails, the request fails with
+        ``PoolWritebackError`` and nothing is installed or reordered.
+        """
+        if not self._has_candidate(name):
+            # Nothing may be evicted.  Refuse before any device access, and
+            # before considering a dirty write-back at all.
+            raise self._pressure_error(name)
+
+        # An eligible clean page costs no write-back.  Trying it first keeps
+        # an admission from disturbing a dirty volume when capacity can be
+        # reclaimed for free.
+        clean = self._pick_clean(name)
+        if clean is not None:
+            self._evict_one(clean)
+            entry = _PoolPage(name, page, data, dirty)
+            self._install(entry)
+            return entry
+
+        # Only dirty candidates remain; attempt exactly one write-back.  A
+        # failure is reported as-is: there is no clean page left to fall back
+        # to, so the victim keeps its complete value and dirty bit for retry.
+        dirty_entry = self._pick_dirty(name)
+        self._writeback(dirty_entry)
+        self._evict_one(dirty_entry)
+        entry = _PoolPage(name, page, data, dirty)
+        self._install(entry)
+        return entry
+
+    def _install(self, entry):
+        key = (entry.volume, entry.page)
+        self._volumes[entry.volume].pages[entry.page] = entry
+        self._order[key] = entry
+        self._order.move_to_end(key)
+
+    def _flush_volume(self, name):
+        """Write this volume's dirty pages and sync its file.
+
+        Other volumes' dirty pages, errors and sync state are never touched.
+        A failed page keeps its complete value and dirty bit for retry; pages
+        written earlier in this call are already accepted and stay clean.
+        """
+        volume = self._volumes[name]
+        for entry in list(volume.pages.values()):
+            if entry.dirty:
+                volume.backing.write(entry.page, entry.data)
+                entry.dirty = False
+        volume.backing.sync()
