@@ -25,6 +25,84 @@ python3 -m venv .venv
 普通 `Buffer(backing, capacity=...)` 仍保持原有直接写回行为，不承诺多页原子性
 或崩溃恢复。下文的 `Buffer.open_recoverable(...)` 另行提供可恢复批次。
 
+## 固定块在线换盘
+
+`mirror.ReplacementFile` 把两块已经存在、等长且对齐的块文件包成普通 Buffer
+后端。运维拿到同样大小但内容不可信的替换盘后，应用可以继续通过同一个
+`Buffer` 读写，同时小步补齐新盘：
+
+```python
+from cache import Buffer
+from mirror import ReplacementFile, ReplacementNotReadyError
+
+with ReplacementFile(
+    "primary.img", "replacement.img", page_size=4096
+) as backing:
+    buf = Buffer(backing, capacity=64)
+
+    # 应用继续 buf.read()/write()；维护调用与前台调用串行交替。
+    # 遇到 OSError 时先排障，再原样调用 rebuild() 续跑。
+    while backing.remaining:
+        backing.rebuild(64)       # limit：1–1024 的非 bool 整数
+
+    try:
+        backing.promote()             # remaining 非零时抛 ReplacementNotReadyError
+    except ReplacementNotReadyError:
+        ...
+
+    # promote 成功后，原 buf 中仍脏驻留的页仍是最新逻辑值；
+    # 后续 buf.flush()/read()/write() 只访问新盘。
+    buf.flush()
+```
+
+构造参数是两个不同的已存在文件路径（硬链接/inode 相同也会拒绝）和仅限
+1–4096 的 `page_size`。两块文件都用现有 `BlockFile` 做完整页 I/O，因此保留
+`pages`、`page_size`、`check/read/write/sync` 约定；页数支持 0–262144。
+打开时只 `fstat` 检查身份、长度、对齐和几何，不读写任何页内容。由于替换盘
+内容不可信，进程内元数据最初把每一页都标记为“新盘不可供读”，即使其字节恰好
+与旧盘相同也不例外。
+
+### 补齐、回退读与前台写回
+
+- `remaining` 是新盘尚缺少完整当前版本的页数。
+- `rebuild(limit)` 按页号从小到大处理这些页，`limit` 必须是 1–1024 的精确
+  `int`（布尔值会被拒绝）。每次成功补齐一页最多进行一次完整页读和一次完整页
+  写；`BlockFile` 对短读/短写的续读续写仍算同一页。已追齐的页不会重做。
+  遇到第一个 `OSError` 立即停止并抛出：此前成功页有效，失败页仍未追齐，故障
+  解除后可继续调用。
+- 补齐状态只针对后端已经成功写到旧盘的完整页；仍留在 Buffer 中的脏页不算
+  后端版本。`rebuild()` 不持有 Buffer 引用，因此不会触发缓存刷盘或改变 LRU。
+- 提升前读仍优先访问旧盘。只有旧盘读抛 `OSError`、且该页在本进程中已有完整
+  当前版本写到新盘时，才回退读新盘。初始原始字节、过时完整页和半写入页都没有
+  当前标记，绝不会成为回退结果。Buffer 命中时根本不进入后端读。
+- 前台淘汰和 `Buffer.flush()` 仍先把完整页写旧盘。旧盘写成功后，后端最多对
+  新盘同一页附带一次尝试写；不会搭车补其他页。新盘写的 `OSError` 不会使已经
+  完成的旧盘写回报为前台失败，但会清除该页的当前标记、把它重新计入
+  `remaining`，并禁止回退读。
+- 提升前 `ReplacementFile.sync()`（也就是普通 `Buffer.flush()` 末尾的同步）
+  只同步旧盘；其成功表示旧盘已同步，不表示新盘已追齐。新盘附带写不做逐页
+  fsync。旧盘写或同步错误仍按原异常抛出，不会报成功。
+
+### 提升与失败边界
+
+`promote()` 在 `remaining != 0` 时抛 `ReplacementNotReadyError`（`RuntimeError`
+子类），此前不写页、不同步、不切换。积压为零时也不会替调用方刷 Buffer 或补页；
+它只先 `fsync` 新盘。新盘同步失败时原样抛 `OSError`，状态仍是旧盘为主，同一会话
+可重试。新盘同步成功后才切换：之后的 `read/write/sync` 只走新盘，并关闭旧端
+描述符；原 Buffer 中尚未淘汰的脏页继续保持最新逻辑值，之后的 `flush()` 只把
+它们写到新盘。重复成功的 `promote()` 无 I/O；切换后 `remaining` 为零，合法的
+`rebuild(limit)` 是空操作。关闭 `ReplacementFile` 是幂等的，只关闭两端
+`BlockFile`，不隐式同步或刷盘。
+
+该保证仅限换盘期间的同一进程：不持久化补齐位图，不支持异常重启后继续换盘，不
+识别静默损坏，也不保证旧盘写/同步故障后还能继续本次换盘会话。实现不使用第三个
+数据文件，不映射或预读整盘；除 Buffer、`BlockFile` 的单页 I/O 和调用方数据外，
+每次只搬运一个页长的数据，并使用与页数成比例的内存元数据记录当前性和顺序。
+
+`test_mirror.py` 全部使用标准库 `TemporaryDirectory` 中的真实文件，并用确定性
+monkey patch/半页 `pwrite` 注入故障，覆盖题目中的三个验收场景、硬链接/几何
+拒绝、额度边界、短 I/O 续写、同步失败重试和提升后仅访问新盘。
+
 ## 可恢复批次刷盘
 
 需要把数据页和指向它的索引页作为同一批提交时，使用：
